@@ -24,7 +24,7 @@ namespace {
 // Work below this many floats stays on one CPU thread.
 constexpr int64_t kParallelThreshold = 1 << 15;
 // Work at or above this many floats is offered to the GPU when built with CUDA.
-[[maybe_unused]] constexpr int64_t kGpuThreshold = 1 << 22;
+[[maybe_unused]] constexpr int64_t kGpuThreshold = 1 << 16;
 
 [[maybe_unused]] bool env_is(const char* name, const char* value) {
     const char* v = std::getenv(name);

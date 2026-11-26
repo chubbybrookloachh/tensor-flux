@@ -7,7 +7,11 @@
       ],
       "env": {
         "TENSOR_FLUX_GATEWAY": "http://127.0.0.1:8000",
-        "ROUTER_CLIENT_TOKEN": "dev-client-token"
+        "ROUTER_CLIENT_TOKEN": "dev-client-token",
+        "ROUTER_ADMIN_TOKEN": "your-admin-token-here",
+        "VAST_API_KEY": "your-vast-api-key-here",
+        "SPOT_SSH_KEY": "~/.ssh/id_ed25519",
+        "ROUTER_LIB": "./libtensor_router.so"
       }
     }
   }

@@ -67,6 +67,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPBearer
+from flow_router import FlowRouter
 from starlette.requests import ClientDisconnect
 
 MIME = "application/octet-stream"
@@ -307,6 +308,7 @@ class Pool:
         self.busy_s = self.capacity_s = 0.
         self.serial = 0
         self.epoch = uuid.uuid4().hex
+        self.flow = FlowRouter()
 
     def advance(self):
         now = time.monotonic()
@@ -326,7 +328,7 @@ class Pool:
         avail = [n for n in self.nodes.values() if n.until > now and n.busy < n.slots]
         if not avail:
             raise Fault(429, "All routing slots are busy", "overloaded", {"Retry-After":"1"})
-        n = min(avail, key=lambda x: (x.busy / x.slots, x.last_pick))
+        n = self.flow.pick(avail, now)
         self.serial += 1
         n.last_pick, n.busy = self.serial, n.busy + 1
         return n
@@ -433,6 +435,10 @@ def make_app():
                 result = await forward(n, s, data)
             else:
                 result = await asyncio.to_thread(app.state.native.run, s, data)
+            pool.flow.record_success(n.name, result.native_ns, result.counts)
+        except Exception:
+            pool.flow.record_error(n.name)
+            raise
         finally:
             pool.release(n)
         h = {"X-Request-ID":rid, "X-Router-Node":node_id if not edge else n.name,
@@ -518,7 +524,7 @@ def make_app():
             authorize(request, admin)
             pool.advance()
             return dict(epoch=pool.epoch, busy_seconds=pool.busy_s, capacity_seconds=pool.capacity_s,
-                        sha256=app.state.native.sha, registered=len(pool.nodes)-1)
+                        sha256=app.state.native.sha, registered=len(pool.nodes)-1, flow=pool.flow.snapshot())
 
         @app.api_route("/internal/workers/{name}", methods=["PUT","DELETE"], include_in_schema=False)
         async def member(name: str, request: Request):

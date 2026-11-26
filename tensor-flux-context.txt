@@ -1,0 +1,1783 @@
+=== FILE: README.md ===
+# Tensor-Flux MCP Router
+
+Zero-overhead binary tensor routing and dynamic GPU spot orchestration over MCP.
+
+
+=== FILE: mcp_config.json ===
+{
+  "mcpServers": {
+    "tensor-flux": {
+      "command": "python3",
+      "args": [
+        "mcp_server.py"
+      ],
+      "env": {
+        "TENSOR_FLUX_GATEWAY": "http://127.0.0.1:8000",
+        "ROUTER_CLIENT_TOKEN": "dev-client-token"
+      }
+    }
+  }
+}
+
+
+=== FILE: mcp_server.py ===
+import os
+import json
+import struct
+import subprocess
+import urllib.request
+from typing import List, Optional
+from mcp.server.mcpserver import MCPServer
+
+mcp = MCPServer("tensor-flux-router")
+
+GATEWAY_URL = os.getenv("TENSOR_FLUX_GATEWAY", "http://127.0.0.1:8000")
+ROUTER_TOKEN = os.getenv("ROUTER_CLIENT_TOKEN", "dev-client-token")
+
+@mcp.tool()
+def find_cheapest_gpu(
+    vast_api_key: str,
+    gpu_name: str = "RTX 5090",
+    max_usd_hour: float = 1.20
+) -> str:
+    """
+    Quét thị trường Vast.ai theo thời gian thực để tìm nút GPU Spot rẻ nhất
+    bằng chính API key của người dùng (BYOK).
+    """
+    env = os.environ.copy()
+    env["VAST_API_KEY"] = vast_api_key
+    env["SPOT_GPU_NAME"] = gpu_name
+    env["SPOT_MAX_USD_HOUR"] = str(max_usd_hour)
+
+    result = subprocess.run(
+        ["python3", "spot_orchestrator.py", "--offers"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30
+    )
+    if result.returncode != 0:
+        return json.dumps({"error": result.stderr.strip() or "Failed to query Vast.ai"})
+    return result.stdout.strip()
+
+@mcp.tool()
+def deploy_spot_worker(
+    vast_api_key: str,
+    docker_image: str,
+    gpu_name: str = "RTX 5090",
+    max_usd_hour: float = 1.20
+) -> str:
+    """
+    Tự động thuê nút GPU Spot rẻ nhất trên Vast.ai và triển khai container tensor-flux
+    tính cước trực tiếp vào tài khoản Vast.ai của người dùng.
+    """
+    env = os.environ.copy()
+    env["VAST_API_KEY"] = vast_api_key
+    env["SPOT_GPU_NAME"] = gpu_name
+    env["SPOT_MAX_USD_HOUR"] = str(max_usd_hour)
+    env["SPOT_DOCKER_IMAGE"] = docker_image
+
+    result = subprocess.run(
+        ["python3", "spot_orchestrator.py", "--apply"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60
+    )
+    if result.returncode != 0:
+        return json.dumps({"error": result.stderr.strip() or "Deployment failed"})
+    return result.stdout.strip()
+
+@mcp.tool()
+def route_tensor_batch(
+    flat_values: List[float],
+    batch_size: int,
+    dim: int,
+    gateway_url: Optional[str] = None,
+    client_token: Optional[str] = None
+) -> str:
+    """
+    Đóng gói mảng số thực thành giao thức nhị phân zero-overhead và đẩy qua lõi
+    C++/CUDA libtensor_router.so để định tuyến siêu tốc.
+    """
+    if len(flat_values) != batch_size * dim:
+        return json.dumps({
+            "error": f"Kích thước không khớp: nhận {len(flat_values)} phần tử, cần {batch_size * dim}"
+        })
+
+    binary_payload = struct.pack(f"<{len(flat_values)}f", *flat_values)
+    target_url = f"{(gateway_url or GATEWAY_URL).rstrip('/')}/v1/compute/route"
+
+    req = urllib.request.Request(
+        target_url,
+        data=binary_payload,
+        method="POST",
+        headers={
+            "Content-Type": "application/octet-stream",
+            "Authorization": f"Bearer {client_token or ROUTER_TOKEN}",
+            "X-Tensor-Batch": str(batch_size),
+            "X-Tensor-Dim": str(dim),
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw_out = resp.read()
+            count = len(raw_out) // 4
+            out_floats = list(struct.unpack(f"<{count}f", raw_out))
+            return json.dumps({
+                "status": "ok",
+                "batch_size": batch_size,
+                "dim": dim,
+                "output": out_floats
+            })
+    except Exception as exc:
+        return json.dumps({"error": str(exc)})
+
+if __name__ == "__main__":
+    mcp.run()
+
+
+=== FILE: spot_orchestrator.py ===
+#!/usr/bin/env python3
+"""Vast.ai interruptible GPU controller. Linux, Python 3.11+, OpenSSH, httpx.
+Run on the gateway host. Keep SPOT_STATE on a durable local filesystem.
+  export VAST_API_KEY=... ROUTER_ADMIN_TOKEN=...
+  export ROUTER_LIB=/absolute/path/libtensor_router.so
+  export SPOT_SSH_KEY=/absolute/path/to/private_key    # register its public key at Vast
+  export SPOT_IMAGE='your-registry/your-cuda-python-image:your-tag'
+  export SPOT_MAX_USD_HOUR=0.45 SPOT_MAX_NODES=3     # example ceilings
+  python3 spot_orchestrator.py --offers              # read-only offer lookup
+  python3 spot_orchestrator.py --once                # read-only load + market snapshot
+  python3 spot_orchestrator.py --apply               # continuous paid autoscaling
+  python3 spot_orchestrator.py --apply --drain       # drain and destroy owned leases
+The gateway must run as one process on loopback at ROUTER_GATEWAY (default
+http://127.0.0.1:8000), with the same .so. gateway_server.py must be adjacent
+or selected by SPOT_GATEWAY_FILE. The Docker image must support Vast ssh_direct
+and the library's CPU/CUDA ABI, with python3 >=3.11, venv/pip, tar, flock and
+a writable /opt. Preinstall FastAPI, Uvicorn and httpx or allow pip to install
+them inside the instance. The orchestrator uploads only the .so, gateway file
+and that worker's credential. No inbound worker HTTP port is published.
+Each new instance pins its SSH key on first use (TOFU). Set SPOT_HOSTKEY_POLICY=yes
+and preseed SPOT_STATE/known_hosts for installations requiring preverified keys.
+
+Load = integral of occupied dispatch slots / integral of available slots between
+samples; local + healthy rented capacity. >70% for SPOT_HIGH_SECONDS (default
+20) adds one node; <30% for SPOT_LOW_SECONDS (180) drains one. SPOT_POLL=10s,
+SPOT_COOLDOWN=60s, SPOT_BOOT_TIMEOUT=600s, SPOT_DRAIN_TIMEOUT=180s (forced
+release of unresponsive/stuck jobs after this bound), SPOT_DISK_GB=16.
+SPOT_MIN_GPU_MB=8192, optional SPOT_GPU_NAME, SPOT_MIN_CUDA, SPOT_MIN_CC
+(compute capability x100). One NVIDIA GPU per lease. The price cap compares
+the bid and quoted hourly total including the requested disk; variable network
+usage and changing provider prices are separate. No global market comparison.
+Order intents and instance IDs survive restart. One controller per state dir.
+If create times out, a unique label recovers the contract automatically once
+visible. A still-unresolved intent blocks new orders; after checking provider
+history, --apply --forget-unconfirmed LABEL releases that specific intent.
+Keep the controller running for health checks, lease renewal, and scale-down.
+Stopping the controller alone leaves purchased instances rented.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import fcntl
+import hashlib
+import io
+import ipaddress
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import secrets
+import shlex
+import shutil
+import socket
+import subprocess
+import tarfile
+import tempfile
+import time
+import uuid
+
+import httpx
+
+LOG = logging.getLogger("tensor.spot")
+API = "https://console.vast.ai"
+REMOTE = "/opt/tensor-router"
+REMOTE_PORT = 18081
+REQUIREMENTS = ["fastapi>=0.110,<1", "uvicorn>=0.27,<1", "httpx>=0.27,<1"]
+
+
+def numeric(name, default, low, high, cast=int):
+    value = cast(os.getenv(name, str(default)))
+    if not low <= value <= high:
+        raise ValueError(f"{name} must be within [{low}, {high}]")
+    return value
+
+
+class Settings:
+    def __init__(self, live):
+        self.api_key = os.environ["VAST_API_KEY"]
+        self.max_price = numeric("SPOT_MAX_USD_HOUR", 0.5, 0.000001, 10000, float)
+        self.max_nodes = numeric("SPOT_MAX_NODES", 3, 1, 32)
+        self.disk = numeric("SPOT_DISK_GB", 16, 1, 4096)
+        self.poll = numeric("SPOT_POLL", 10, 2, 120)
+        self.high = numeric("SPOT_HIGH_SECONDS", 20, 0, 86400)
+        self.low = numeric("SPOT_LOW_SECONDS", 180, 0, 86400)
+        self.cooldown = numeric("SPOT_COOLDOWN", 60, 0, 86400)
+        self.boot_timeout = numeric("SPOT_BOOT_TIMEOUT", 600, 30, 86400)
+        self.drain_timeout = numeric("SPOT_DRAIN_TIMEOUT", 180, 10, 86400)
+        self.ttl = max(60, self.poll*6)
+        self.root = Path(os.getenv("SPOT_STATE","./router-fleet")).resolve()
+        self.gateway = os.getenv("ROUTER_GATEWAY","http://127.0.0.1:8000").rstrip("/")
+        address = httpx.URL(self.gateway)
+        if address.scheme != "http" or address.host not in {"localhost","127.0.0.1","::1"}:
+            raise ValueError("ROUTER_GATEWAY must point at the local gateway")
+        self.admin = os.getenv("ROUTER_ADMIN_TOKEN","")
+        self.image = os.getenv("SPOT_IMAGE","")
+        self.lib = Path(os.getenv("ROUTER_LIB","./libtensor_router.so")).resolve()
+        self.script = Path(os.getenv("SPOT_GATEWAY_FILE",str(Path(__file__).with_name("gateway_server.py")))).resolve()
+        self.key = Path(os.getenv("SPOT_SSH_KEY","~/.ssh/id_ed25519")).expanduser().resolve()
+        self.hostkey = os.getenv("SPOT_HOSTKEY_POLICY","accept-new")
+        if self.hostkey not in {"yes","accept-new"}:
+            raise ValueError("Invalid SPOT_HOSTKEY_POLICY")
+        if live:
+            if not all((self.admin,self.image,self.key.is_file(),self.lib.is_file(),
+                        self.script.is_file(),shutil.which("ssh"))):
+                raise ValueError("Live mode needs gateway admin token, image, SSH key, ssh, .so and gateway file")
+            with self.lib.open("rb") as f:
+                self.sha = hashlib.file_digest(f,"sha256").hexdigest()
+
+
+class Rejected(RuntimeError):
+    """The provider explicitly reported that the requested action failed."""
+
+
+class Vast:
+    def __init__(self, http, cfg):
+        self.http, self.cfg = http,cfg
+
+    def call(self, method, path, **kwargs):
+        res = self.http.request(method,API+path,
+                   headers={"Authorization":"Bearer "+self.cfg.api_key}, **kwargs)
+        res.raise_for_status()
+        obj = res.json()
+        if not isinstance(obj,dict):
+            raise ValueError("Unexpected Vast response")
+        if obj.get("success") is False:
+            raise Rejected(f"Vast rejected {method} {path}")
+        return obj
+
+    def offers(self):
+        query = {"type":"bid","verified":{"eq":True},"rentable":{"eq":True},"rented":{"eq":False},
+                 "gpu_arch":{"eq":"nvidia"},"num_gpus":{"eq":1},"cpu_arch":{"eq":"amd64"},
+                 "gpu_ram":{"gte":numeric("SPOT_MIN_GPU_MB",8192,1,1048576)},
+                 "direct_port_count":{"gte":1},"disk_space":{"gte":self.cfg.disk},
+                 "allocated_storage":self.cfg.disk,"dph_total":{"lte":self.cfg.max_price},
+                 "order":[["dph_total","asc"]],"limit":100}
+        if os.getenv("SPOT_GPU_NAME"):
+            query["gpu_name"] = {"eq":os.environ["SPOT_GPU_NAME"]}
+        if os.getenv("SPOT_MIN_CUDA"):
+            query["cuda_max_good"] = {"gte":numeric("SPOT_MIN_CUDA",0,1,100,float)}
+        if os.getenv("SPOT_MIN_CC"):
+            query["compute_cap"] = {"gte":numeric("SPOT_MIN_CC",0,100,10000)}
+        out = []
+        for offer in self.call("GET","/api/v0/bundles/",params={"q":json.dumps(query)})["offers"]:
+            bid = float(offer.get("min_bid") or 0)
+            price = float(offer.get("dph_total") or 0)
+            if 0 < bid <= self.cfg.max_price and 0 < price <= self.cfg.max_price:
+                out.append(dict(offer=int(offer["id"]),gpu=offer.get("gpu_name"),bid=bid,usd_h=price))
+        return sorted(out,key=lambda x:(x["usd_h"],x["bid"],x["offer"]))
+
+    def inventory(self):
+        rows, seen, params = {}, set(), {"limit":25}
+        while True:
+            page = self.call("GET","/api/v1/instances",params=params)
+            for r in page["instances"]:
+                rows[int(r["id"])] = r
+            token = page.get("next_token")
+            if not token:
+                return rows
+            if token in seen:
+                raise RuntimeError("Vast repeated an inventory cursor")
+            seen.add(token)
+            params["after_token"] = token
+
+    def create(self, offer, label):
+        answer = self.call("PUT",f"/api/v0/asks/{offer['offer']}/",
+                       json={"client_id":"me","label":label,"image":self.cfg.image,"disk":self.cfg.disk,
+                             "runtype":"ssh_direct","price":offer["bid"]})
+        contract = int(answer["new_contract"])
+        if contract < 1:
+            raise RuntimeError("Invalid instance ID")
+        return contract
+
+    def destroy(self, ident):
+        try:
+            self.call("DELETE",f"/api/v0/instances/{ident}/")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+
+
+class FleetState:
+    def __init__(self, root):
+        root.mkdir(mode=0o700,parents=True,exist_ok=True)
+        self.path = root/"state.json"
+        self.lock = (root/"controller.lock").open("a")
+        fcntl.flock(self.lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if self.path.exists():
+            self.data = json.loads(self.path.read_text())
+        else:
+            self.data = {"owner":uuid.uuid4().hex[:16],"last_scale":0,"leases":{}}
+            self.save()
+        self.leases = self.data["leases"]
+
+    def save(self):
+        with tempfile.NamedTemporaryFile(mode="w",dir=self.path.parent,delete=False) as f:
+            json.dump(self.data,f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name,self.path)
+        fd = os.open(self.path.parent,os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def intent(self, offer):
+        label = "tr-"+self.data["owner"]+"-"+uuid.uuid4().hex[:12]
+        rec = {"label":label,"id":None,"stage":"requesting","created":time.time(),
+               "token":secrets.token_hex(32),"offer":offer,"port":0,"last_ok":0}
+        self.leases[label] = rec
+        self.data["last_scale"] = time.time()
+        self.save()  # Make intent durable BEFORE a network call that may create a paid resource.
+        return rec
+
+
+class Load:
+    def __init__(self):
+        self.previous = None
+        self.high = self.low = 0.
+
+    def sample(self, m, max_gap):
+        now = time.monotonic()
+        cur = (now,m["epoch"],float(m["busy_seconds"]),float(m["capacity_seconds"]))
+        prev, self.previous = self.previous, cur
+        if prev and prev[1] == cur[1] and 0 < cur[0]-prev[0] <= max_gap and cur[3] > prev[3]:
+            dt = cur[0]-prev[0]
+            ratio = (cur[2]-prev[2])/(cur[3]-prev[3])
+            if math.isfinite(ratio) and 0 <= ratio <= 1.00001:
+                self.high = self.high+dt if ratio > .7 else 0.
+                self.low = self.low+dt if ratio < .3 else 0.
+                return ratio
+        self.high = self.low = 0.
+        return None
+
+
+def local_call(http,cfg,method,path,**kwargs):
+    res = http.request(method,cfg.gateway+path,headers={"Authorization":"Bearer "+cfg.admin},
+                       timeout=5,**kwargs)
+    res.raise_for_status()
+    return res.json()
+
+
+def ssh_address(row):
+    ip = ipaddress.ip_address(row["public_ipaddr"])
+    if not ip.is_global:
+        raise ValueError("Vast direct SSH requires a public IP")
+    bindings = (row.get("ports") or {}).get("22/tcp") or []
+    port = int(bindings[0]["HostPort"]) if bindings else 0
+    if not 0 < port <= 65535:
+        raise ValueError("Direct SSH port is not ready")
+    return str(ip),port
+
+
+def worker_health(http,rec):
+    if not rec["port"]:
+        return None
+    try:
+        r = http.get(f"http://127.0.0.1:{rec['port']}/internal/health",
+                     headers={"Authorization":"Bearer "+rec["token"]},timeout=2)
+        r.raise_for_status()
+        h = r.json()
+        if (isinstance(h,dict) and h.get("node") == rec["label"] and h.get("backend") == 1
+                and h.get("slots") == 1 and h.get("busy") in (0,1)
+                and isinstance(h.get("sha256"),str)):
+            return h
+    except (httpx.HTTPError,ValueError):
+        pass
+    return None
+
+
+def control_path(cfg,rec):
+    # OpenSSH limits Unix-domain socket path lengths.
+    return str(cfg.root/("mux-"+str(rec["id"])))
+
+
+def stop_tunnel(cfg, rec):
+    path = control_path(cfg,rec)
+    if Path(path).exists():
+        try:
+            subprocess.run(["ssh","-F","/dev/null","-S",path,"-O","exit","localhost"],
+                           stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=8)
+        except (OSError,subprocess.TimeoutExpired) as exc:
+            LOG.warning("Could not close local SSH tunnel for %s: %s",rec["label"],exc)
+
+
+def choose_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        return sock.getsockname()[1]
+
+
+def deploy(cfg, rec, endpoint):
+    """Run slow SSH, dependency installation and upload off the control loop."""
+    ip, port = endpoint
+    path = control_path(cfg,rec)
+    target = "root@"+ip
+    base = ["ssh","-F","/dev/null","-p",str(port),"-i",str(cfg.key),"-S",path,
+            "-o","BatchMode=yes","-o","IdentitiesOnly=yes","-o","ConnectTimeout=8",
+            "-o","ServerAliveInterval=10","-o","ServerAliveCountMax=2",
+            "-o","HostKeyAlias="+rec["label"],"-o","StrictHostKeyChecking="+cfg.hostkey,
+            "-o","UserKnownHostsFile="+str(cfg.root/"known_hosts")]
+    checked = subprocess.run(base+["-O","check",target],capture_output=True,timeout=10)
+    if checked.returncode:
+        forward = f"127.0.0.1:{rec['port']}:127.0.0.1:{REMOTE_PORT}"
+        subprocess.run(base+["-fNT","-M","-o","ExitOnForwardFailure=yes","-L",forward,target],
+                       check=True,timeout=20,stdout=subprocess.DEVNULL)
+    with httpx.Client(trust_env=False) as client:
+        ready = worker_health(client,rec)
+        if ready and ready["sha256"] == cfg.sha:
+            return
+    exports = {"ROUTER_ROLE":"worker","ROUTER_HOST":"127.0.0.1","ROUTER_PORT":str(REMOTE_PORT),
+               "ROUTER_LIB":REMOTE+"/libtensor_router.so","ROUTER_WORKER_TOKEN":rec["token"],
+               "ROUTER_NODE":rec["label"],"ROUTER_REQUIRE_CUDA":"1","ROUTER_SLOTS":"1"}
+    script = ("#!/bin/sh\nset -eu\numask 077\ncd "+REMOTE+"\n"+
+              "\n".join("export "+k+"="+shlex.quote(v) for k,v in exports.items())+
+              "\npython3 -c 'import sys; assert sys.version_info >= (3,11)'\n"
+              "if ! python3 -c 'import fastapi,uvicorn,httpx' 2>/dev/null; then\n"
+              "  python3 -m venv --system-site-packages .venv\n"
+              "  . .venv/bin/activate\n  python3 -m pip install "+shlex.join(REQUIREMENTS)+"\nfi\n"
+              "exec python3 gateway_server.py\n").encode()
+    with tempfile.TemporaryFile() as bundle:
+        with tarfile.open(fileobj=bundle,mode="w") as archive:
+            archive.add(cfg.lib,arcname="libtensor_router.so",recursive=False)
+            archive.add(cfg.script,arcname="gateway_server.py",recursive=False)
+            item = tarfile.TarInfo("start-worker.sh")
+            item.mode,item.size = 0o700,len(script)
+            archive.addfile(item,io.BytesIO(script))
+        bundle.seek(0)
+        # Hold flock for the lifetime of the worker. A retry cannot bind a second worker.
+        # Atomic rename keeps the old inode alive if a worker still maps its .so.
+        remote = (f"umask 077 && mkdir -p {REMOTE} && cd {REMOTE} && "
+                  "stage=$(mktemp -d ./upload.XXXXXXXX) && trap 'rm -rf -- \"$stage\"' EXIT && "
+                  "tar xf - -C \"$stage\" && "
+                  f"(cd \"$stage\" && echo '{cfg.sha}  libtensor_router.so' | sha256sum -c - >/dev/null) && "
+                  "mv -f \"$stage\"/libtensor_router.so \"$stage\"/gateway_server.py \"$stage\"/start-worker.sh . && "
+                  "{ nohup flock -n worker.lock sh start-worker.sh </dev/null >>worker.log 2>&1 & }")
+        subprocess.run(base+[target,remote],stdin=bundle,stdout=subprocess.DEVNULL,
+                       check=True,timeout=min(240,cfg.boot_timeout))
+
+
+class Controller:
+    def __init__(self,cfg,http,market,state,pool):
+        self.cfg,self.http,self.market,self.state,self.pool = cfg,http,market,state,pool
+        self.load = Load()
+        self.tasks = {}
+        self.attempt = {}
+
+    def unregister(self,rec):
+        return local_call(self.http,self.cfg,"DELETE","/internal/workers/"+rec["label"])["busy"]
+
+    def draining(self,rec,reason):
+        if rec["stage"] not in {"draining","destroying"}:
+            rec.update(stage="draining",drain_started=time.time())
+            self.state.data["last_scale"] = time.time()
+            self.state.save()
+            LOG.info("Draining %s (%s)",rec["label"],reason)
+
+    def collect_tasks(self):
+        for label,job in self.tasks.copy().items():
+            if job.done():
+                del self.tasks[label]
+                try:
+                    job.result()
+                except Exception as exc:
+                    LOG.warning("Bootstrap %s: %s",label,exc)
+
+    def remove(self,rec):
+        stop_tunnel(self.cfg,rec)
+        del self.state.leases[rec["label"]]
+        self.attempt.pop(rec["label"],None)
+        self.state.save()
+
+    def release(self,rec):
+        expired = time.time()-rec["drain_started"] >= self.cfg.drain_timeout
+        if rec["stage"] != "destroying":
+            try:
+                busy = self.unregister(rec)
+            except httpx.HTTPError:
+                busy = None
+            health = worker_health(self.http,rec)
+            remote_idle = health is not None and health["busy"] == 0
+            never_exposed = not rec.get("exposed", bool(rec["last_ok"]))
+            idle = busy == 0 and (remote_idle or never_exposed) and rec["label"] not in self.tasks
+            if not idle and not expired:
+                return
+            if not idle:
+                LOG.warning("Drain deadline reached for %s",rec["label"])
+            rec["stage"] = "destroying"
+            self.state.save()
+        stop_tunnel(self.cfg,rec)
+        self.market.destroy(rec["id"])
+        LOG.info("Requested deletion of contract %s",rec["id"])
+        # Keep the ID until a complete inventory confirms disappearance.
+
+    def reconcile(self,rec,rows,drain_all,gateway_ok):
+        label = rec["label"]
+        matches = [r for r in rows.values() if r.get("label") == label]
+        if len(matches) > 1:
+            raise RuntimeError("Provider has duplicate instance labels for "+label)
+        if rec["id"] is None:
+            if not matches:
+                LOG.warning("Awaiting order reconciliation for %s (new orders paused)",label)
+                return
+            rec.update(id=int(matches[0]["id"]),stage="starting")
+            self.state.save()
+        row = rows.get(rec["id"])
+        if row is None:
+            # Delayed inventory immediately after create must not re-trigger an order.
+            if rec["stage"] == "destroying":
+                self.remove(rec)
+            elif rec.get("missing_since") is None:
+                rec["missing_since"] = time.time()
+                self.state.save()
+            else:
+                if gateway_ok:
+                    self.unregister(rec)
+                if time.time()-rec["missing_since"] >= max(120,self.cfg.boot_timeout):
+                    self.remove(rec)
+            return
+        if row.get("label") != label:
+            raise RuntimeError(f"Contract {rec['id']} has a different label; verify ownership")
+        if rec.pop("missing_since",None) is not None:
+            self.state.save()
+        if drain_all:
+            self.draining(rec,"operator drain")
+        if rec["stage"] in {"draining","destroying"}:
+            self.release(rec)
+            return
+        running = row.get("actual_status") == "running"
+        worker_ok = False
+        if running:
+            h = worker_health(self.http,rec)
+            if h and h.get("sha256") == self.cfg.sha and gateway_ok:
+                worker_ok = True
+                # A lost registration reply may still have admitted jobs.
+                if not rec.get("exposed"):
+                    rec["exposed"] = True
+                    self.state.save()
+                try:
+                    local_call(self.http,self.cfg,"PUT","/internal/workers/"+label,
+                               json={"port":rec["port"],"slots":h["slots"],
+                                     "token":rec["token"],"ttl":self.cfg.ttl})
+                except httpx.HTTPError as exc:
+                    LOG.warning("Could not register %s: %s",label,exc)
+                else:
+                    rec.update(stage="ready",last_ok=time.time())
+                    self.state.save()
+                    return
+        if rec["stage"] == "ready":
+            rec["stage"] = "recovering"
+            self.state.save()
+        if time.time()-(rec["last_ok"] or rec["created"]) >= self.cfg.boot_timeout:
+            self.draining(rec,"readiness timeout or preemption")
+            self.release(rec)
+            return
+        if gateway_ok:
+            self.unregister(rec)
+        if not running or not gateway_ok or worker_ok or label in self.tasks:
+            return
+        if time.monotonic()-self.attempt.get(label,-math.inf) < 30:
+            return
+        endpoint = ssh_address(row)
+        if rec["port"] and not Path(control_path(self.cfg,rec)).exists():
+            # A restarted host may have reassigned this ephemeral port.
+            with socket.socket() as sock:
+                try:
+                    sock.bind(("127.0.0.1",rec["port"]))
+                except OSError:
+                    rec["port"] = 0
+        if not rec["port"]:
+            rec["port"] = choose_port()
+            self.state.save()
+        self.attempt[label] = time.monotonic()
+        self.tasks[label] = self.pool.submit(deploy,self.cfg,rec.copy(),endpoint)
+
+    def scale(self,ratio):
+        if ratio is None or time.time()-self.state.data["last_scale"] < self.cfg.cooldown:
+            return
+        leases = list(self.state.leases.values())
+        if any(r["stage"] != "ready" or r.get("missing_since") for r in leases):
+            return
+        if ratio > .7 and self.load.high >= self.cfg.high and len(leases) < self.cfg.max_nodes:
+            offers = self.market.offers()
+            if not offers:
+                LOG.info("No eligible spot offer within the price ceiling")
+                return
+            rec = self.state.intent(offers[0])
+            LOG.info("Ordering %s at bid %.6f USD/h",rec["label"],offers[0]["bid"])
+            try:
+                ident = self.market.create(offers[0],rec["label"])
+            except Rejected:
+                del self.state.leases[rec["label"]]
+                self.state.save()
+                raise
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in {400,401,403,404,409,422,429}:
+                    # Provider explicitly declined the order. Try a fresh offer after cooldown.
+                    del self.state.leases[rec["label"]]
+                    self.state.save()
+                raise
+            rec.update(id=ident,stage="starting")
+            self.state.save()
+            self.load.high = 0
+        elif ratio < .3 and self.load.low >= self.cfg.low and leases:
+            rec = max(leases,key=lambda r:r["offer"]["usd_h"])
+            self.draining(rec,"low load")
+            self.release(rec)
+            self.load.low = 0
+
+    def tick(self,drain_all):
+        self.collect_tasks()
+        rows = self.market.inventory()
+        gateway_ok,ratio = False,None
+        try:
+            metrics = local_call(self.http,self.cfg,"GET","/internal/metrics")
+            gateway_ok = drain_all or metrics["sha256"] == self.cfg.sha
+            if not gateway_ok:
+                LOG.error("Gateway library SHA-256 differs from deployment artifact")
+            else:
+                ratio = self.load.sample(metrics,max(30,3*self.cfg.poll))
+        except httpx.HTTPError as exc:
+            LOG.warning("Gateway metrics unavailable: %s",exc)
+        for rec in list(self.state.leases.values()):
+            try:
+                self.reconcile(rec,rows,drain_all,gateway_ok)
+            except (httpx.HTTPError,KeyError,ValueError,RuntimeError,OSError,subprocess.SubprocessError) as exc:
+                LOG.warning("Reconcile %s: %s",rec["label"],exc)
+                # Avoid new purchases on an incomplete view of this fleet.
+                ratio = None
+        if not drain_all and gateway_ok:
+            self.scale(ratio)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--apply",action="store_true",help="enable paid resource lifecycle")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--offers",action="store_true",help="print eligible offers, then exit")
+    mode.add_argument("--once",action="store_true",help="one read-only observation")
+    mode.add_argument("--drain",action="store_true",help="destroy this controller's leases after draining")
+    mode.add_argument("--forget-unconfirmed",metavar="LABEL",help="resolve a verified failed order")
+    args = p.parse_args()
+    if (args.drain or args.forget_unconfirmed) and not args.apply:
+        p.error("--drain and --forget-unconfirmed require --apply")
+    if args.apply and (args.offers or args.once):
+        p.error("--offers and --once are read-only")
+    os.umask(0o077)
+    logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    cfg = Settings(args.apply and not (args.drain or args.forget_unconfirmed))
+    if not args.offers and not cfg.admin and not args.forget_unconfirmed:
+        p.error("Set ROUTER_ADMIN_TOKEN")
+    with httpx.Client(timeout=12,trust_env=False) as http:
+        market = Vast(http,cfg)
+        if args.offers:
+            print(json.dumps(market.offers(),indent=2))
+            return
+        if not args.apply:
+            load = Load()
+            while True:
+                first = local_call(http,cfg,"GET","/internal/metrics")
+                load.sample(first,max(30,3*cfg.poll))
+                time.sleep(cfg.poll)
+                second = local_call(http,cfg,"GET","/internal/metrics")
+                ratio = load.sample(second,max(30,3*cfg.poll))
+                print(json.dumps({"mode":"read-only","utilization":ratio,
+                                  "cheapest":next(iter(market.offers()),None)}),flush=True)
+                if args.once:
+                    return
+        state = FleetState(cfg.root)
+        if args.forget_unconfirmed:
+            label = args.forget_unconfirmed
+            r = state.leases.get(label)
+            if not r or r["id"] is not None or any(x.get("label") == label for x in market.inventory().values()):
+                p.error("Only an unresolved intent absent from the full provider inventory can be forgotten")
+            del state.leases[label]
+            state.save()
+            return
+        if len(str(cfg.root/"mux-999999999999")) > 100:
+            p.error("Use a shorter SPOT_STATE path for OpenSSH control sockets")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            controller = Controller(cfg,http,market,state,pool)
+            while not args.drain or state.leases:
+                try:
+                    controller.tick(args.drain)
+                except (httpx.HTTPError,ValueError,KeyError,RuntimeError,OSError) as exc:
+                    LOG.warning("Control loop will reconcile again: %s",exc)
+                if not args.drain or state.leases:
+                    time.sleep(cfg.poll)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+
+
+=== FILE: gateway_server.py ===
+#!/usr/bin/env python3
+"""Binary tensor routing gateway and GPU worker. Linux little-endian, Python 3.11+.
+Install: python3 -m pip install 'fastapi>=0.110,<1' 'uvicorn>=0.27,<1' 'httpx>=0.27,<1'
+Start: set ROUTER_LIB, ROUTER_CLIENTS (JSON tenant -> bearer key), ROUTER_ADMIN_TOKEN,
+then python3 gateway_server.py. Use one process per gateway; bind behind HTTPS for
+public service. ROUTER_HOST defaults to 127.0.0.1, ROUTER_PORT to 8000. Set
+ROUTER_DB to a persistent SQLite path. /v1/compute/usage reports the caller's totals.
+Optional ROUTER_USD_PER_GB and ROUTER_USD_PER_MS default to 0 (meter-only).
+ROUTER_SLOTS=1 sets concurrent native calls; size against available GPU memory.
+ROUTER_INGRESS=8 limits concurrent uploads, routing and ledger commits.
+Set it at least as high as the total dispatch slots you want busy in parallel.
+
+POST /v1/compute/route
+  Authorization: Bearer <client key>, Content-Type: application/octet-stream
+  X-Tensor-Batch: B, X-Tensor-Dim: D (both nonnegative).
+  X-Tensor-Keys: 1 if keys appended; X-Tensor-Deadlines: 1 if deadlines appended.
+  Body (little-endian, no padding): float32[B,D], optional uint64[B], optional
+  float32[B], in that order. Absent arrays become NULL. NaN/Inf in tensors pass
+  to the library for per-item classification. Default limits: 16 MiB input,
+  262144 rows, 1048576 columns. Zero-size axes supported.
+  Binary response: int32[B] status, float32[B] route cost, float32[D] sink.
+  0 ROUTED, 1 DROP_OBSTACLE, 2 DROP_UNREACHABLE, 3 DROP_LATE, 4 DROP_CORRUPT.
+  Only ROUTED rows contribute to sink; all B rows retain their original indices.
+  Route cost uses the library's units. X-Router-Native-Ms measures the C call.
+  X-Router-Elapsed-Ms is server wall time through ledger commit, before transmission.
+  X-Router-GB-Per-Ms = input tensor bytes / 1e9 / native ms.
+  X-Router-Charge-Nanousd is USD * 1e9 rounded once per successful batch.
+  Optional Idempotency-Key (1..128 printable identifier chars). A duplicate returns
+  409, with the original X-Request-ID after commit; clients can retrieve their
+  receipt via GET /v1/compute/usage/{id}. Response tensors are never persisted.
+
+Example client:
+  import struct, httpx
+  data = struct.pack('<4f', 1., 2., 3., 4.)
+  r = httpx.post('http://127.0.0.1:8000/v1/compute/route', content=data,
+      headers={'Authorization':'Bearer '+key, 'Content-Type':'application/octet-stream',
+               'X-Tensor-Batch':'2','X-Tensor-Dim':'2'})
+  r.raise_for_status()
+  status0, status1, cost0, cost1, sink0, sink1 = struct.unpack('<2i2f2f', r.content)
+
+Workers use the same file with ROUTER_ROLE=worker, ROUTER_NODE, ROUTER_WORKER_TOKEN,
+ROUTER_REQUIRE_CUDA=1. The controller deploys these automatically inside the
+rented container and registers its local SSH-forwarded port. Single gateway and
+single orchestrator run on the same stable host and share its loopback network.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import ctypes as C
+import hashlib
+import hmac
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import uuid
+from contextlib import asynccontextmanager, closing
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
+
+import httpx
+import uvicorn
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse, Response
+from fastapi.security import HTTPBearer
+from starlette.requests import ClientDisconnect
+
+MIME = "application/octet-stream"
+MAX_BODY, MAX_BATCH, MAX_DIM = 16 << 20, 262144, 1048576
+STATUSES = ("routed", "drop-obstacle", "drop-unreachable", "drop-late", "drop-corrupt")
+PF, PU, PI = C.POINTER(C.c_float), C.POINTER(C.c_uint64), C.POINTER(C.c_int32)
+TOKEN = re.compile(r"[!-~]{16,512}", re.ASCII)
+NODE = re.compile(r"[a-z0-9-]{1,80}", re.ASCII)
+
+
+class Fault(Exception):
+    def __init__(self, status, message, code, headers=None):
+        self.status, self.message, self.code = status, message, code
+        self.headers = headers or {}
+
+
+def denied():
+    return Fault(401, "Invalid bearer credential", "invalid_api_key",
+                 {"WWW-Authenticate": "Bearer"})
+
+
+def secret(value):
+    if not isinstance(value, str) or not TOKEN.fullmatch(value):
+        raise ValueError("Bearer credentials must contain 16..512 visible ASCII characters")
+    return value
+
+
+def bearer(request):
+    scheme, _, value = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not TOKEN.fullmatch(value):
+        raise denied()
+    return value
+
+
+def authorize(request, expected):
+    if not hmac.compare_digest(bearer(request), expected):
+        raise denied()
+
+
+def number(value, limit, name):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,18}", value):
+        raise Fault(400, f"Invalid {name}", "invalid_header")
+    result = int(value)
+    if result > limit:
+        raise Fault(413, f"{name} exceeds configured limit", "batch_too_large")
+    return result
+
+
+@dataclass(frozen=True)
+class Shape:
+    batch: int
+    dim: int
+    keys: int
+    deadlines: int
+
+    @classmethod
+    def parse(cls, h):
+        if h.get("content-type", "").partition(";")[0].strip().lower() != MIME:
+            raise Fault(415, "Use application/octet-stream", "invalid_content_type")
+        if h.get("content-encoding", "identity").lower() != "identity":
+            raise Fault(415, "Unsupported content encoding", "invalid_content_encoding")
+        s = cls(number(h.get("x-tensor-batch"), MAX_BATCH, "batch"),
+                number(h.get("x-tensor-dim"), MAX_DIM, "dim"),
+                number(h.get("x-tensor-keys", "0"), 1, "keys"),
+                number(h.get("x-tensor-deadlines", "0"), 1, "deadlines"))
+        if s.size > MAX_BODY:
+            raise Fault(413, "Input exceeds 16 MiB", "batch_too_large")
+        if "content-length" in h and number(h["content-length"], MAX_BODY, "length") != s.size:
+            raise Fault(400, "Body length does not match shape", "invalid_length")
+        return s
+
+    @property
+    def tensor_bytes(self):
+        return self.batch * self.dim * 4
+
+    @property
+    def size(self):
+        return self.tensor_bytes + self.batch * (self.keys * 8 + self.deadlines * 4)
+
+    @property
+    def output_size(self):
+        return 8 * self.batch + 4 * self.dim
+
+    def headers(self):
+        return dict(zip(("X-Tensor-Batch","X-Tensor-Dim","X-Tensor-Keys","X-Tensor-Deadlines"),
+                        map(str, (self.batch, self.dim, self.keys, self.deadlines))))
+
+
+async def read_batch(request, shape):
+    data = bytearray()
+    try:
+        async with asyncio.timeout(30):
+            async for chunk in request.stream():
+                if len(data) + len(chunk) > shape.size:
+                    raise Fault(400, "Unexpected trailing bytes", "invalid_length")
+                data.extend(chunk)
+    except TimeoutError:
+        raise Fault(408, "Upload exceeded 30 seconds", "upload_timeout") from None
+    except ClientDisconnect:
+        raise Fault(400, "Client disconnected during upload", "incomplete_upload") from None
+    if len(data) != shape.size:
+        raise Fault(400, "Truncated batch", "invalid_length")
+    return data
+
+
+@dataclass
+class Result:
+    data: bytes
+    counts: tuple
+    native_ns: int
+
+
+class Native:
+    """Binding for tensor_router.h. Each call exclusively owns all writable buffers."""
+    def __init__(self, path, require_cuda):
+        if sys.byteorder != "little" or C.sizeof(C.c_float) != 4:
+            raise RuntimeError("This binary wire implementation requires little-endian float32")
+        path = Path(path).resolve(strict=True)
+        with path.open("rb") as src:
+            self.sha = hashlib.file_digest(src, "sha256").hexdigest()
+        self.lib = C.CDLL(str(path))
+        info, version = self.lib.route_tensor_info, self.lib.route_tensor_version
+        info.argtypes = [C.POINTER(C.c_int64), C.POINTER(C.c_int64), PI]
+        info.restype = None
+        version.argtypes, version.restype = [], C.c_char_p
+        self.call = self.lib.route_tensor_batch
+        self.call.argtypes = [PF, C.c_int64, C.c_int64, PU, PF, PI, PF, PF]
+        self.call.restype = C.c_int64
+        slots, routable, backend = C.c_int64(), C.c_int64(), C.c_int32()
+        info(C.byref(slots), C.byref(routable), C.byref(backend))
+        self.backend = backend.value
+        self.info = dict(table_slots=slots.value, routable_slots=routable.value,
+                         backend=self.backend, version=(version() or b"").decode("utf8", "replace"),
+                         sha256=self.sha)
+        if self.backend not in (0, 1) or (require_cuda and self.backend != 1):
+            raise RuntimeError("Requested CUDA backend is unavailable or backend ID is invalid")
+
+    def run(self, s, data):
+        # Zero rows still require a valid status pointer; nonzero dim needs a tensor pointer.
+        tensors = ((C.c_float * (s.batch * s.dim)).from_buffer(data) if s.tensor_bytes
+                   else (C.c_float * 1)() if s.dim else None)
+        pos = s.tensor_bytes
+        keys = None
+        if s.keys:
+            key_type = C.c_uint64 * s.batch
+            keys = (key_type.from_buffer_copy(data, pos) if pos % C.alignment(C.c_uint64)
+                    else key_type.from_buffer(data, pos))
+            pos += 8 * s.batch
+        deadlines = (C.c_float * s.batch).from_buffer(data, pos) if s.deadlines else None
+        # One aligned output blob, with no per-row Python objects on the wire.
+        output = bytearray(s.output_size)
+        status = (C.c_int32 * s.batch).from_buffer(output) if s.batch else (C.c_int32 * 1)()
+        latency = (C.c_float * s.batch).from_buffer(output, 4*s.batch) if s.batch else None
+        sink = (C.c_float * s.dim).from_buffer(output, 8*s.batch) if s.dim else None
+        start = time.perf_counter_ns()
+        routed = self.call(tensors, s.batch, s.dim, keys, deadlines, status, latency, sink)
+        elapsed = max(1, time.perf_counter_ns() - start)
+        if routed < 0:
+            if routed == -2:
+                raise Fault(503, "Native backend unavailable", "backend_unavailable")
+            raise Fault(502, "Native library rejected validated arguments", "native_error")
+        counts = [0] * len(STATUSES)
+        for code in memoryview(output)[:4*s.batch].cast("i"):
+            if not 0 <= code < len(counts):
+                raise Fault(502, "Unknown native status", "invalid_native_result")
+            counts[code] += 1
+        if routed != counts[0]:
+            raise Fault(502, "Inconsistent native routed count", "invalid_native_result")
+        return Result(bytes(output), tuple(counts), elapsed)
+
+
+def rate(name):
+    value = Decimal(os.getenv(name, "0"))
+    if not value.is_finite() or not 0 <= value <= 1000:
+        raise ValueError(f"{name} must be a finite USD rate between 0 and 1000")
+    return value
+
+
+class Ledger:
+    def __init__(self):
+        self.path = os.getenv("ROUTER_DB", "router-usage.sqlite3")
+        self.gb_rate, self.ms_rate = rate("ROUTER_USD_PER_GB"), rate("ROUTER_USD_PER_MS")
+        with closing(self.db()) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("""CREATE TABLE IF NOT EXISTS usage(
+                id TEXT PRIMARY KEY, tenant TEXT NOT NULL, idem TEXT, node TEXT NOT NULL,
+                bytes INTEGER NOT NULL, native_ns INTEGER NOT NULL, nanousd INTEGER NOT NULL,
+                created_unix INTEGER NOT NULL, UNIQUE(tenant,idem))""")
+            db.commit()
+
+    def db(self):
+        db = sqlite3.connect(self.path, timeout=5)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def previous(self, tenant, idem):
+        with closing(self.db()) as db:
+            row = db.execute("SELECT id FROM usage WHERE tenant=? AND idem=?", (tenant, idem)).fetchone()
+            return row["id"] if row else None
+
+    def record(self, rid, tenant, idem, node, size, ns):
+        charge = int((size*self.gb_rate + ns*1000*self.ms_rate).to_integral_value(rounding=ROUND_HALF_UP))
+        with closing(self.db()) as db, db:
+            db.execute("INSERT INTO usage VALUES(?,?,?,?,?,?,?,?)",
+                       (rid, tenant, idem, node, size, ns, charge, int(time.time())))
+        return charge
+
+    def report(self, tenant, rid=None):
+        with closing(self.db()) as db:
+            if rid is None:
+                row = db.execute("""SELECT count(*) AS requests, coalesce(sum(bytes),0) AS bytes,
+                      coalesce(sum(native_ns),0) AS native_ns, coalesce(sum(nanousd),0) AS nanousd
+                      FROM usage WHERE tenant=?""", (tenant,)).fetchone()
+            else:
+                row = db.execute("""SELECT id,node,bytes,native_ns,nanousd,created_unix
+                                   FROM usage WHERE tenant=? AND id=?""", (tenant,rid)).fetchone()
+            if row is None:
+                raise Fault(404, "Receipt does not exist", "not_found")
+            return dict(row)
+
+
+@dataclass
+class Node:
+    name: str
+    slots: int
+    port: int = 0
+    token: str = ""
+    until: float = float("inf")
+    busy: int = 0
+    last_pick: int = 0
+
+
+class Pool:
+    """All state changes run on the single ASGI event loop."""
+    def __init__(self, slots):
+        self.nodes = {"local": Node("local", slots)}
+        self.last = time.monotonic()
+        self.busy_s = self.capacity_s = 0.
+        self.serial = 0
+        self.epoch = uuid.uuid4().hex
+
+    def advance(self):
+        now = time.monotonic()
+        for n in self.nodes.copy().values():
+            dt = max(0., min(now, n.until) - self.last)
+            elapsed = now - self.last
+            self.busy_s += n.busy * elapsed
+            # A draining slot still contributes capacity until its job completes.
+            self.capacity_s += n.slots * dt + n.busy * (elapsed - dt)
+            if n.until <= now and not n.busy:
+                del self.nodes[n.name]
+        self.last = now
+        return now
+
+    def reserve(self):
+        now = self.advance()
+        avail = [n for n in self.nodes.values() if n.until > now and n.busy < n.slots]
+        if not avail:
+            raise Fault(429, "All routing slots are busy", "overloaded", {"Retry-After":"1"})
+        n = min(avail, key=lambda x: (x.busy / x.slots, x.last_pick))
+        self.serial += 1
+        n.last_pick, n.busy = self.serial, n.busy + 1
+        return n
+
+    def release(self, node):
+        self.advance()
+        node.busy -= 1
+
+
+def make_app():
+    role = os.getenv("ROUTER_ROLE", "gateway")
+    if role not in {"gateway", "worker"}:
+        raise ValueError("Unknown ROUTER_ROLE")
+    edge = role == "gateway"
+    slots = int(os.getenv("ROUTER_SLOTS", "1"))
+    ingress = int(os.getenv("ROUTER_INGRESS", "8"))
+    if not 1 <= slots <= ingress <= 256:
+        raise ValueError("Require 1 <= ROUTER_SLOTS <= ROUTER_INGRESS <= 256")
+    admin = secret(os.environ["ROUTER_ADMIN_TOKEN" if edge else "ROUTER_WORKER_TOKEN"])
+    clients = json.loads(os.environ["ROUTER_CLIENTS"]) if edge else {}
+    if edge and (not isinstance(clients, dict) or not clients or
+                 len(set(clients.values())) != len(clients) or admin in clients.values()):
+        raise ValueError("Use distinct client and admin credentials")
+    for value in clients.values():
+        secret(value)
+    node_id = "local" if edge else os.environ["ROUTER_NODE"]
+    if not NODE.fullmatch(node_id):
+        raise ValueError("Invalid ROUTER_NODE")
+    pool, active_keys, jobs = Pool(slots), set(), set()
+    admitted = 0
+
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.native = Native(os.getenv("ROUTER_LIB", "./libtensor_router.so"),
+                                  os.getenv("ROUTER_REQUIRE_CUDA", "0") == "1")
+        app.state.ledger = Ledger() if edge else None
+        async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
+            app.state.http = client
+            yield
+            if jobs:
+                await asyncio.gather(*list(jobs), return_exceptions=True)
+
+    app = FastAPI(title="Tensor Router", version="1", lifespan=lifespan,
+                  dependencies=[Depends(HTTPBearer(auto_error=False))])
+
+    @app.exception_handler(Fault)
+    async def failure(request, exc):
+        kind = "server_error" if exc.status >= 500 else "invalid_request_error"
+        return JSONResponse({"error":{"message":exc.message,"type":kind,"code":exc.code,"param":None}},
+                            status_code=exc.status, headers=exc.headers)
+
+    def tenant(request):
+        value = bearer(request)
+        for name, key in clients.items():
+            if hmac.compare_digest(value, key):
+                return name
+        raise denied()
+
+    @app.get("/internal/health")
+    async def health(request: Request):
+        authorize(request, admin)
+        return dict(node=node_id, slots=slots, busy=pool.nodes["local"].busy, **app.state.native.info)
+
+    async def forward(n, s, data):
+        headers = {**s.headers(), "Content-Type":MIME, "Authorization":"Bearer "+n.token,
+                   "Content-Length":str(s.size)}
+        async def chunks():
+            if data:
+                yield memoryview(data)
+        sent = time.perf_counter_ns()
+        try:
+            async with app.state.http.stream("POST", f"http://127.0.0.1:{n.port}/internal/route",
+                                             headers=headers, content=chunks()) as res:
+                if res.status_code == 429:
+                    raise Fault(429, "Worker busy", "overloaded", {"Retry-After":"1"})
+                res.raise_for_status()
+                h = res.headers
+                counts = tuple(int(h["x-router-"+k]) for k in STATUSES)
+                ns = int(h["x-router-native-ns"])
+                if (min(counts) < 0 or sum(counts) != s.batch or ns < 1
+                    or ns > time.perf_counter_ns()-sent+1_000_000
+                    or int(h["content-length"]) != s.output_size or h["x-router-node"] != n.name
+                    or h.get("content-encoding", "identity") != "identity"):
+                    raise ValueError("Invalid worker result")
+                out = bytearray()
+                async for chunk in res.aiter_raw():
+                    if len(out)+len(chunk) > s.output_size:
+                        raise ValueError("Oversize worker output")
+                    out.extend(chunk)
+                if len(out) != s.output_size:
+                    raise ValueError("Incomplete worker result")
+                return Result(bytes(out), counts, ns)
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            pool.advance()
+            n.until = 0  # Re-enabled only after the controller's next readiness check.
+            raise Fault(502, "Spot worker unavailable", "worker_unavailable") from exc
+
+    async def process(request, customer, idem, rid, started):
+        s = Shape.parse(request.headers)
+        data = await read_batch(request, s)
+        n = pool.reserve()
+        try:
+            if n.port:
+                result = await forward(n, s, data)
+            else:
+                result = await asyncio.to_thread(app.state.native.run, s, data)
+        finally:
+            pool.release(n)
+        h = {"X-Request-ID":rid, "X-Router-Node":node_id if not edge else n.name,
+             "X-Tensor-Batch":str(s.batch), "X-Tensor-Dim":str(s.dim),
+             "X-Router-Input-Bytes":str(s.tensor_bytes), "X-Router-Native-Ns":str(result.native_ns),
+             "X-Router-Native-Ms":f"{result.native_ns/1e6:.6f}",
+             "X-Router-GB-Per-Ms":f"{s.tensor_bytes/(1000*result.native_ns):.12g}",
+             **{"X-Router-"+k:str(v) for k,v in zip(STATUSES,result.counts)}}
+        if edge:
+            try:
+                charge = await asyncio.to_thread(app.state.ledger.record, rid, customer, idem,
+                                                n.name, s.tensor_bytes, result.native_ns)
+            except sqlite3.Error as exc:
+                raise Fault(503, "Cannot commit usage receipt", "ledger_unavailable") from exc
+            h["X-Router-Charge-Nanousd"] = str(charge)
+        h["X-Router-Elapsed-Ms"] = f"{(time.perf_counter_ns()-started)/1e6:.6f}"
+        return Response(result.data, media_type=MIME, headers=h)
+
+    async def handle(request: Request):
+        nonlocal admitted
+        started = time.perf_counter_ns()
+        customer = tenant(request) if edge else None
+        if not edge:
+            authorize(request, admin)
+        idem = request.headers.get("idempotency-key") if edge else None
+        if idem is not None and not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", idem):
+            raise Fault(400, "Invalid Idempotency-Key", "invalid_key")
+        key = (customer, idem)
+        if idem and key in active_keys:
+            raise Fault(409, "Request in progress", "in_progress")
+        if admitted >= ingress:
+            raise Fault(429, "Ingress at capacity", "overloaded", {"Retry-After":"1"})
+        admitted += 1
+        if idem:
+            active_keys.add(key)
+
+        async def work():
+            nonlocal admitted
+            try:
+                if idem:
+                    prev = await asyncio.to_thread(app.state.ledger.previous, customer, idem)
+                    if prev:
+                        raise Fault(409, "Request already billed", "already_billed", {"X-Request-ID":prev})
+                return await process(request, customer, idem, uuid.uuid4().hex, started)
+            finally:
+                active_keys.discard(key)
+                admitted -= 1
+
+        task = asyncio.create_task(work())
+        jobs.add(task)
+        def finished(future):
+            jobs.discard(future)
+            if not future.cancelled():
+                future.exception()  # A disconnected caller can leave a completed job behind.
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    binary = {MIME: {"schema": {"type": "string", "format": "binary"}}}
+    app.add_api_route(
+        "/v1/compute/route" if edge else "/internal/route", handle, methods=["POST"],
+        response_class=Response, summary="Route a row-major float32 tensor batch",
+        responses={200: {"description": "int32 statuses, float32 route costs, float32 sink", "content": binary}},
+        openapi_extra={
+            "requestBody": {"required": True, "content": binary},
+            "parameters": [
+                {"name": name, "in": "header", "required": required,
+                 "schema": {"type": "integer", "minimum": 0, "maximum": maximum}}
+                for name, required, maximum in [
+                    ("X-Tensor-Batch", True, MAX_BATCH), ("X-Tensor-Dim", True, MAX_DIM),
+                    ("X-Tensor-Keys", False, 1), ("X-Tensor-Deadlines", False, 1)]
+            ]})
+    if edge:
+        @app.get("/v1/compute/usage")
+        async def usage(request: Request):
+            return await asyncio.to_thread(app.state.ledger.report, tenant(request))
+
+        @app.get("/v1/compute/usage/{rid}")
+        async def receipt(rid: str, request: Request):
+            return await asyncio.to_thread(app.state.ledger.report, tenant(request), rid)
+
+        @app.get("/internal/metrics")
+        async def metrics(request: Request):
+            authorize(request, admin)
+            pool.advance()
+            return dict(epoch=pool.epoch, busy_seconds=pool.busy_s, capacity_seconds=pool.capacity_s,
+                        sha256=app.state.native.sha, registered=len(pool.nodes)-1)
+
+        @app.api_route("/internal/workers/{name}", methods=["PUT","DELETE"], include_in_schema=False)
+        async def member(name: str, request: Request):
+            authorize(request, admin)
+            if not NODE.fullmatch(name) or name == "local":
+                raise Fault(400, "Invalid node ID", "invalid_node")
+            pool.advance()
+            n = pool.nodes.get(name)
+            if request.method == "DELETE":
+                if n:
+                    n.until = 0
+                return {"busy":n.busy if n else 0}
+            try:
+                entry = await request.json()
+                port, count, ttl = entry["port"], entry["slots"], entry["ttl"]
+                token = secret(entry["token"])
+            except (KeyError, TypeError, ValueError):
+                raise Fault(400, "Invalid worker registration", "invalid_worker") from None
+            if not (type(port) is int and 1024 <= port <= 65535 and type(count) is int
+                    and 1 <= count <= 256 and type(ttl) is int and 5 <= ttl <= 3600):
+                raise Fault(400, "Invalid worker capacity/port/lease", "invalid_worker")
+            if n and n.busy and (port, count, token) != (n.port,n.slots,n.token):
+                raise Fault(409, "Drain worker before reconfiguration", "busy")
+            n = n or Node(name,count)
+            n.port, n.slots, n.token, n.until = port, count, token, time.monotonic()+ttl
+            pool.nodes[name] = n
+            return {"registered":name}
+    return app
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.parse_args()
+    os.umask(0o077)
+    uvicorn.run(make_app(), host=os.getenv("ROUTER_HOST","127.0.0.1"),
+                port=int(os.getenv("ROUTER_PORT","8000")), workers=1,
+                limit_concurrency=int(os.getenv("ROUTER_INGRESS","8"))+32)
+
+
+=== FILE: Dockerfile ===
+FROM nvidia/cuda:12.4.1-devel-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-pip build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY . /app
+
+RUN make clean && make
+
+RUN pip3 install --no-cache-dir fastapi uvicorn httpx requests numpy
+
+EXPOSE 8000
+CMD ["python3", "gateway_server.py"]
+
+
+=== FILE: Makefile ===
+# libtensor_router build.
+#   make            CPU build (CUDA backend added automatically when nvcc is on PATH)
+#   make CUDA=0     force CPU-only
+#   make test       build, then run test_router.py
+FIELD   ?= output_field.bin
+CXX     ?= c++
+NVCC    ?= nvcc
+UNAME   := $(shell uname -s)
+CUDA    ?= $(if $(shell command -v $(NVCC) 2>/dev/null),1,0)
+
+CXXFLAGS = -std=c++17 -O3 -fPIC -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden
+LDFLAGS  = -shared
+LDLIBS   =
+ifeq ($(UNAME),Darwin)
+  LDFLAGS += -Wl,-install_name,@rpath/libtensor_router.so
+  STRIP    = strip -x
+else
+  LDLIBS  += -pthread
+  STRIP    = strip --strip-unneeded
+endif
+
+OBJS = build/tensor_router.o
+ifeq ($(CUDA),1)
+  CXXFLAGS += -DTR_WITH_CUDA
+  OBJS     += build/tensor_router_cuda.o
+  LDLIBS   += -lcudart
+  NVFLAGS   = -O3 -std=c++17 -Xcompiler -fPIC,-fvisibility=hidden -Isrc
+endif
+
+all: libtensor_router.so
+
+build/build_lut: tools/build_lut.cpp | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -o $@ $<
+
+generated/router_lut.inc: build/build_lut $(FIELD) | generated
+	./build/build_lut $(FIELD) $@
+
+build/tensor_router.o: src/tensor_router.cpp src/tensor_router.h src/router_core.h generated/router_lut.inc | build
+	$(CXX) $(CXXFLAGS) -Isrc -Igenerated -c -o $@ $<
+
+build/tensor_router_cuda.o: src/tensor_router_cuda.cu src/router_core.h | build
+	$(NVCC) $(NVFLAGS) -c -o $@ $<
+
+libtensor_router.so: $(OBJS)
+	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(STRIP) $@
+
+build generated:
+	mkdir -p $@
+
+test: libtensor_router.so
+	python3 test_router.py
+
+clean:
+	rm -rf build generated libtensor_router.so
+
+.PHONY: all test clean
+
+
+=== FILE: src/router_core.h ===
+// router_core.h — routing primitives shared bit-for-bit by the CPU and CUDA
+// backends (internal; not installed).
+#pragma once
+#include <stdint.h>
+#include <string.h>
+
+#ifdef __CUDACC__
+#  define TR_HD static __host__ __device__ __forceinline__
+#else
+#  define TR_HD static inline
+#endif
+
+#define TR_SALT 0xA24BAED4963EE407ull
+
+TR_HD uint32_t tr_f2u(float f) {
+#ifdef __CUDA_ARCH__
+    return __float_as_uint(f);
+#else
+    uint32_t u; memcpy(&u, &f, 4); return u;
+#endif
+}
+TR_HD float tr_u2f(uint32_t u) {
+#ifdef __CUDA_ARCH__
+    return __uint_as_float(u);
+#else
+    float f; memcpy(&f, &u, 4); return f;
+#endif
+}
+
+TR_HD uint64_t tr_mix64(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+TR_HD uint64_t tr_rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
+
+// Hash a tensor row and check it for NaN/Inf in one pass. Four independent
+// lanes keep the multiply chains short. Bit-exact on host and device.
+TR_HD uint64_t tr_hash_row(const float* row, int64_t dim, int* corrupt) {
+    const uint64_t P1 = 0x9E3779B185EBCA87ull, P2 = 0xC2B2AE3D27D4EB4Full;
+    uint64_t h[4] = {P1, P2, P1 ^ P2, P1 + P2};
+    int bad = 0;
+    int64_t i = 0;
+    for (; i + 4 <= dim; i += 4) {
+        for (int l = 0; l < 4; ++l) {
+            uint32_t w = tr_f2u(row[i + l]);
+            bad |= (w & 0x7F800000u) == 0x7F800000u;
+            h[l] = tr_rotl(h[l] ^ (uint64_t(w) * P2), 31) * P1;
+        }
+    }
+    for (; i < dim; ++i) {
+        uint32_t w = tr_f2u(row[i]);
+        bad |= (w & 0x7F800000u) == 0x7F800000u;
+        h[0] = tr_rotl(h[0] ^ (uint64_t(w) * P2), 31) * P1;
+    }
+    *corrupt = bad;
+    uint64_t r = tr_rotl(h[0], 1) + tr_rotl(h[1], 7) + tr_rotl(h[2], 12) + tr_rotl(h[3], 18);
+    return tr_mix64(r ^ uint64_t(dim));
+}
+
+TR_HD uint32_t tr_slot(uint64_t key, uint32_t slots) {
+    return uint32_t(tr_mix64(key ^ TR_SALT) % slots);
+}
+
+// Decode a table entry and apply the obstacle / reachability / deadline filters.
+TR_HD int32_t tr_classify(uint64_t entry, float deadline, float* latency) {
+    const uint32_t cls = uint32_t(entry >> 48) & 0xFFu;
+    const float lat = tr_u2f(uint32_t(entry));
+    if (cls == 1) { *latency = tr_u2f(0x7FC00000u); return 1; }  // obstacle
+    if (cls != 0) { *latency = tr_u2f(0x7FC00000u); return 2; }  // unreachable
+    *latency = lat;
+    if (deadline > 0.0f && lat > deadline) return 3;               // late
+    return 0;
+}
+
+
+=== FILE: src/tensor_router.cpp ===
+// tensor_router.cpp — CPU backend and dispatch for libtensor_router.
+#include "tensor_router.h"
+#include "router_core.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+namespace {
+#include "router_lut.inc"  // generated: TR_LUT, TR_LUT_SLOTS, TR_LUT_ROUTABLE
+}
+
+#ifdef TR_WITH_CUDA
+extern "C" int tr_cuda_route(const uint64_t* lut, uint32_t slots, const float* tensors, int64_t batch,
+                             int64_t dim, const uint64_t* keys, const float* deadlines, int32_t* status_out,
+                             float* latency_out, float* sink_out, int64_t* accepted);
+#endif
+
+namespace {
+
+// Work below this many floats stays on one CPU thread.
+constexpr int64_t kParallelThreshold = 1 << 15;
+// Work at or above this many floats is offered to the GPU when built with CUDA.
+[[maybe_unused]] constexpr int64_t kGpuThreshold = 1 << 22;
+
+[[maybe_unused]] bool env_is(const char* name, const char* value) {
+    const char* v = std::getenv(name);
+    return v && std::strcmp(v, value) == 0;
+}
+
+unsigned thread_count(int64_t work) {
+    if (work < kParallelThreshold) return 1;
+    unsigned n = std::thread::hardware_concurrency();
+    if (const char* v = std::getenv("TR_NUM_THREADS")) n = unsigned(std::max(1, std::atoi(v)));
+    n = std::max(1u, std::min(n, 32u));
+    return unsigned(std::min<int64_t>(n, std::max<int64_t>(1, work / kParallelThreshold)));
+}
+
+// Routes rows [lo, hi); accumulates ROUTED rows into acc (length dim) if non-null.
+int64_t route_range(const float* tensors, int64_t lo, int64_t hi, int64_t dim, const uint64_t* keys,
+                    const float* deadlines, int32_t* status_out, float* latency_out, double* acc) {
+    int64_t routed = 0;
+    for (int64_t i = lo; i < hi; ++i) {
+        const float* row = tensors ? tensors + i * dim : nullptr;
+        int corrupt = 0;
+        uint64_t key;
+        if (keys) {
+            key = keys[i];
+            if (row) tr_hash_row(row, dim, &corrupt);  // NaN/Inf scan only
+        } else {
+            key = row ? tr_hash_row(row, dim, &corrupt) : 0;
+        }
+        float lat;
+        const float dl = deadlines ? deadlines[i] : 0.0f;
+        int32_t st = tr_classify(TR_LUT[tr_slot(key, TR_LUT_SLOTS)], dl, &lat);
+        if (corrupt) { st = TR_DROP_CORRUPT; lat = NAN; }
+        status_out[i] = st;
+        if (latency_out) latency_out[i] = (st == TR_ROUTED || st == TR_DROP_LATE) ? lat : NAN;
+        if (st == TR_ROUTED) {
+            ++routed;
+            if (acc) for (int64_t j = 0; j < dim; ++j) acc[j] += row[j];
+        }
+    }
+    return routed;
+}
+
+int64_t route_cpu(const float* tensors, int64_t batch, int64_t dim, const uint64_t* keys,
+                  const float* deadlines, int32_t* status_out, float* latency_out, float* sink_out) {
+    const bool want_sink = sink_out && dim > 0;
+    const unsigned nt = thread_count(batch * std::max<int64_t>(dim, 1));
+    std::vector<std::vector<double>> acc(nt, std::vector<double>(want_sink ? size_t(dim) : 0, 0.0));
+    std::vector<int64_t> routed(nt, 0);
+
+    auto work = [&](unsigned t) {
+        const int64_t lo = batch * t / nt, hi = batch * (t + 1) / nt;
+        routed[t] = route_range(tensors, lo, hi, dim, keys, deadlines, status_out, latency_out,
+                                want_sink ? acc[t].data() : nullptr);
+    };
+    if (nt == 1) {
+        work(0);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(nt - 1);
+        for (unsigned t = 1; t < nt; ++t) pool.emplace_back(work, t);
+        work(0);
+        for (auto& th : pool) th.join();
+    }
+
+    int64_t total = 0;
+    for (int64_t r : routed) total += r;
+    if (want_sink) {
+        for (int64_t j = 0; j < dim; ++j) {
+            double s = 0;
+            for (unsigned t = 0; t < nt; ++t) s += acc[t][size_t(j)];
+            sink_out[j] = float(s);
+        }
+    }
+    return total;
+}
+
+}  // namespace
+
+extern "C" {
+
+TR_API int64_t route_tensor_batch(const float* tensors, int64_t batch, int64_t dim, const uint64_t* keys,
+                                  const float* deadlines, int32_t* status_out, float* latency_out,
+                                  float* sink_out) {
+    if (batch < 0 || dim < 0 || (batch > 0 && !status_out) || (dim > 0 && batch > 0 && !tensors))
+        return TR_ERR_ARGS;
+    if (batch == 0) {
+        if (sink_out) std::fill(sink_out, sink_out + dim, 0.0f);
+        return 0;
+    }
+#ifdef TR_WITH_CUDA
+    if (!env_is("TR_BACKEND", "cpu") && batch * std::max<int64_t>(dim, 1) >= kGpuThreshold) {
+        int64_t accepted = 0;
+        if (tr_cuda_route(TR_LUT, TR_LUT_SLOTS, tensors, batch, dim, keys, deadlines, status_out, latency_out,
+                          sink_out, &accepted) == 0)
+            return accepted;
+        if (env_is("TR_BACKEND", "cuda")) return TR_ERR_BACKEND;  // fall back to CPU otherwise
+    }
+#endif
+    return route_cpu(tensors, batch, dim, keys, deadlines, status_out, latency_out, sink_out);
+}
+
+TR_API void route_tensor_info(int64_t* slots, int64_t* routable, int32_t* backend) {
+    if (slots) *slots = TR_LUT_SLOTS;
+    if (routable) *routable = TR_LUT_ROUTABLE;
+#ifdef TR_WITH_CUDA
+    if (backend) *backend = 1;
+#else
+    if (backend) *backend = 0;
+#endif
+}
+
+TR_API const char* route_tensor_version(void) {
+#ifdef TR_WITH_CUDA
+    return "tensor_router 1.0 (cpu+cuda)";
+#else
+    return "tensor_router 1.0 (cpu)";
+#endif
+}
+
+}  // extern "C"
+
+
+=== FILE: src/tensor_router.h ===
+/* tensor_router.h — public C API of libtensor_router.
+ *
+ * The routing table is compiled into the library (generated from
+ * output_field.bin at build time), so the library needs no data files at run
+ * time and exposes no grid coordinates: callers only see a status, a latency
+ * (route cost) and the accumulated sink tensor.
+ */
+#ifndef TENSOR_ROUTER_H
+#define TENSOR_ROUTER_H
+
+#include <stdint.h>
+
+#if defined(_WIN32)
+#  define TR_API __declspec(dllexport)
+#else
+#  define TR_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Per-item status written to status_out. */
+enum {
+    TR_ROUTED           = 0, /* reached the sink; included in sink_out              */
+    TR_DROP_OBSTACLE    = 1, /* entry slot maps into an obstacle (mask = 0) cell    */
+    TR_DROP_UNREACHABLE = 2, /* fluid pocket sealed off from the sink               */
+    TR_DROP_LATE        = 3, /* route latency exceeds the item's deadline           */
+    TR_DROP_CORRUPT     = 4  /* tensor contains NaN or Inf                          */
+};
+
+/* Error codes (negative return values). */
+enum {
+    TR_ERR_ARGS    = -1, /* NULL required pointer or negative size */
+    TR_ERR_BACKEND = -2  /* GPU backend failed and CPU fallback disabled */
+};
+
+/* Route a batch of `batch` tensors, each a contiguous row of `dim` float32.
+ *
+ *   tensors     [batch*dim]  row-major; may be NULL only if dim == 0
+ *   keys        [batch]      routing keys; NULL = derive from tensor contents
+ *   deadlines   [batch]      latency budget per item; NULL or <= 0 = no limit
+ *   status_out  [batch]      required, one of TR_ROUTED / TR_DROP_*
+ *   latency_out [batch]      optional; route cost for ROUTED/LATE, NaN otherwise
+ *   sink_out    [dim]        optional; overwritten with the sum of ROUTED rows
+ *
+ * Returns the number of ROUTED items, or a negative TR_ERR_* code.
+ * Thread-safe: the table is read-only and no global state is mutated.
+ */
+TR_API int64_t route_tensor_batch(const float* tensors, int64_t batch, int64_t dim,
+                                  const uint64_t* keys, const float* deadlines,
+                                  int32_t* status_out, float* latency_out, float* sink_out);
+
+/* Table summary: number of slots, routable slots, active backend (0 CPU, 1 CUDA). */
+TR_API void route_tensor_info(int64_t* slots, int64_t* routable, int32_t* backend);
+
+/* Version / build string. */
+TR_API const char* route_tensor_version(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* TENSOR_ROUTER_H */
+
+
+=== FILE: src/tensor_router_cuda.cu ===
+// tensor_router_cuda.cu — CUDA backend for libtensor_router.
+// Built only when nvcc is available (make CUDA=1). Uses the same router_core.h
+// primitives as the CPU path, so results are bit-identical except for the
+// summation order of sink_out (both accumulate in double).
+#include <cuda_runtime.h>
+#include <math.h>
+#include <mutex>
+#include <stdint.h>
+
+#include "router_core.h"
+
+namespace {
+
+uint64_t* g_lut = nullptr;
+std::once_flag g_lut_once;
+cudaError_t g_lut_err = cudaSuccess;
+
+__global__ void classify_kernel(const uint64_t* __restrict__ lut, uint32_t slots, const float* __restrict__ tensors,
+                                int64_t batch, int64_t dim, const uint64_t* __restrict__ keys,
+                                const float* __restrict__ deadlines, int32_t* __restrict__ status,
+                                float* __restrict__ latency, unsigned long long* __restrict__ accepted) {
+    for (int64_t i = blockIdx.x * int64_t(blockDim.x) + threadIdx.x; i < batch; i += int64_t(gridDim.x) * blockDim.x) {
+        const float* row = tensors ? tensors + i * dim : nullptr;
+        int corrupt = 0;
+        uint64_t key;
+        if (keys) {
+            key = keys[i];
+            if (row) tr_hash_row(row, dim, &corrupt);
+        } else {
+            key = row ? tr_hash_row(row, dim, &corrupt) : 0;
+        }
+        float lat;
+        int32_t st = tr_classify(lut[tr_slot(key, slots)], deadlines ? deadlines[i] : 0.0f, &lat);
+        if (corrupt) { st = 4; lat = __int_as_float(0x7FC00000); }
+        status[i] = st;
+        if (latency) latency[i] = (st == 0 || st == 3) ? lat : __int_as_float(0x7FC00000);
+        if (st == 0) atomicAdd(accepted, 1ull);
+    }
+}
+
+// One thread per column; consecutive threads read consecutive floats of a row.
+__global__ void sink_kernel(const float* __restrict__ tensors, int64_t batch, int64_t dim,
+                            const int32_t* __restrict__ status, float* __restrict__ sink) {
+    for (int64_t j = blockIdx.x * int64_t(blockDim.x) + threadIdx.x; j < dim; j += int64_t(gridDim.x) * blockDim.x) {
+        double s = 0.0;
+        for (int64_t i = 0; i < batch; ++i)
+            if (status[i] == 0) s += tensors[i * dim + j];
+        sink[j] = float(s);
+    }
+}
+
+struct DevBuf {
+    void* p = nullptr;
+    ~DevBuf() { if (p) cudaFree(p); }
+    cudaError_t alloc(size_t n) { return n ? cudaMalloc(&p, n) : cudaSuccess; }
+};
+
+#define TR_CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) return int(e_); } while (0)
+
+}  // namespace
+
+extern "C" int tr_cuda_route(const uint64_t* lut, uint32_t slots, const float* tensors, int64_t batch, int64_t dim,
+                             const uint64_t* keys, const float* deadlines, int32_t* status_out, float* latency_out,
+                             float* sink_out, int64_t* accepted) {
+    std::call_once(g_lut_once, [&] {
+        g_lut_err = cudaMalloc(&g_lut, size_t(slots) * sizeof(uint64_t));
+        if (g_lut_err == cudaSuccess)
+            g_lut_err = cudaMemcpy(g_lut, lut, size_t(slots) * sizeof(uint64_t), cudaMemcpyHostToDevice);
+    });
+    TR_CK(g_lut_err);
+
+    const size_t nf = size_t(batch) * size_t(dim);
+    DevBuf d_t, d_k, d_dl, d_st, d_lat, d_sink, d_acc;
+    TR_CK(d_t.alloc(tensors ? nf * sizeof(float) : 0));
+    TR_CK(d_k.alloc(keys ? size_t(batch) * sizeof(uint64_t) : 0));
+    TR_CK(d_dl.alloc(deadlines ? size_t(batch) * sizeof(float) : 0));
+    TR_CK(d_st.alloc(size_t(batch) * sizeof(int32_t)));
+    TR_CK(d_lat.alloc(latency_out ? size_t(batch) * sizeof(float) : 0));
+    TR_CK(d_sink.alloc(sink_out && dim ? size_t(dim) * sizeof(float) : 0));
+    TR_CK(d_acc.alloc(sizeof(unsigned long long)));
+
+    if (tensors) TR_CK(cudaMemcpy(d_t.p, tensors, nf * sizeof(float), cudaMemcpyHostToDevice));
+    if (keys) TR_CK(cudaMemcpy(d_k.p, keys, size_t(batch) * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    if (deadlines) TR_CK(cudaMemcpy(d_dl.p, deadlines, size_t(batch) * sizeof(float), cudaMemcpyHostToDevice));
+    TR_CK(cudaMemset(d_acc.p, 0, sizeof(unsigned long long)));
+
+    const int threads = 256;
+    const int blocks = int((batch + threads - 1) / threads < 65535 ? (batch + threads - 1) / threads : 65535);
+    classify_kernel<<<blocks, threads>>>(g_lut, slots, (const float*)d_t.p, batch, dim, (const uint64_t*)d_k.p,
+                                         (const float*)d_dl.p, (int32_t*)d_st.p, (float*)d_lat.p,
+                                         (unsigned long long*)d_acc.p);
+    TR_CK(cudaGetLastError());
+    if (sink_out && dim) {
+        const int sblocks = int((dim + threads - 1) / threads < 65535 ? (dim + threads - 1) / threads : 65535);
+        sink_kernel<<<sblocks, threads>>>((const float*)d_t.p, batch, dim, (const int32_t*)d_st.p, (float*)d_sink.p);
+        TR_CK(cudaGetLastError());
+    }
+
+    unsigned long long acc = 0;
+    TR_CK(cudaMemcpy(&acc, d_acc.p, sizeof acc, cudaMemcpyDeviceToHost));
+    TR_CK(cudaMemcpy(status_out, d_st.p, size_t(batch) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    if (latency_out) TR_CK(cudaMemcpy(latency_out, d_lat.p, size_t(batch) * sizeof(float), cudaMemcpyDeviceToHost));
+    if (sink_out && dim) TR_CK(cudaMemcpy(sink_out, d_sink.p, size_t(dim) * sizeof(float), cudaMemcpyDeviceToHost));
+    *accepted = int64_t(acc);
+    return 0;
+}
