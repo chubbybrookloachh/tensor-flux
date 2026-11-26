@@ -3,3 +3,10 @@ __pycache__/
 *.pyc
 .venv/
 .DS_Store
+build/
+generated/
+*.o
+*.so
+*.bin
+*.png
+*.sqlite3
